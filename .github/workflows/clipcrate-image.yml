@@ -30,10 +30,11 @@ on:
     paths:
       - clipcrate/**
       - .github/workflows/clipcrate-image.yml
+      - .github/scripts/clipcrate-publish.sh
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag, or SHA to publish (must be a commit on main)
+        description: Branch, tag, or full commit SHA to publish (must be a commit on main)
         required: true
         default: main
 
@@ -116,6 +117,9 @@ jobs:
           push: false
           load: true
           tags: ${{ env.IMAGE }}:local
+          # The publish job uses this label to prove which commit an image
+          # was built from before it publishes or reuses it.
+          labels: org.opencontainers.image.revision=${{ steps.resolve.outputs.target-sha }}
           cache-from: type=gha,scope=clipcrate
           cache-to: type=gha,mode=max,scope=clipcrate
 
@@ -163,8 +167,8 @@ jobs:
           fi
           echo "clipcrate started and stopped at the database connection, as expected with no database."
 
-      # The publish job has cloud credentials and deliberately runs no code
-      # from this repository, so the tested image is handed to it as a file.
+      # The publish job has cloud credentials and deliberately builds nothing,
+      # so the tested image is handed to it as a file.
       - name: Save image for publishing
         if: steps.resolve.outputs.publish == 'true'
         run: docker save "${IMAGE}:local" | gzip > "${RUNNER_TEMP}/clipcrate-image.tar.gz"
@@ -192,6 +196,7 @@ jobs:
       group: clipcrate-publish-${{ needs.build.outputs.target-sha }}
       cancel-in-progress: false
     permissions:
+      contents: read
       id-token: write
     env:
       SHORT_SHA: ${{ needs.build.outputs.short-sha }}
@@ -226,6 +231,14 @@ jobs:
           check staging STAGING
           check production PRODUCTION
 
+      # Only the publish script, and always from main: this job runs only
+      # when the workflow itself was loaded from main. The commit being
+      # published is never checked out here.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Download image
         uses: actions/download-artifact@v4
         with:
@@ -236,40 +249,25 @@ jobs:
         run: |
           docker load --input "${RUNNER_TEMP}/clipcrate-image.tar.gz"
           docker image inspect "${IMAGE}:local" >/dev/null
+          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
 
-      # A short-SHA tag is published once and then left alone. If the tag is
-      # already in the registry, a rerun or a manual run for the same commit
-      # reports the existing digest instead of replacing the image behind a
-      # tag that a deployment may already pin.
-      - name: Write push script
-        run: |
-          cat > "${RUNNER_TEMP}/push-image.sh" <<'SCRIPT'
-          #!/usr/bin/env bash
-          set -euo pipefail
+      # A short-SHA tag is published once and then left alone, so a rerun or
+      # a manual run cannot replace the image behind a tag that a deployment
+      # may already pin. Both registries are looked up before anything is
+      # pushed. See .github/scripts/clipcrate-publish.sh.
+      - name: Authenticate to production
+        if: steps.config.outputs.production == 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
+          service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
 
-          registry_image="$1"
-          ref="${registry_image}:${SHORT_SHA}"
-
-          if docker pull --quiet "$ref" >/dev/null 2>&1; then
-            echo "::notice::${ref} is already published and was left unchanged."
-          else
-            docker tag "${IMAGE}:local" "$ref"
-            docker push "$ref"
-          fi
-
-          digest="$(docker image inspect "$ref" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-            | grep -F "${registry_image}@" | head -n 1 | cut -d@ -f2)"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not read the registry digest for ${ref}"
-            exit 1
-          fi
-
-          echo "Published ${ref} at ${digest}"
-          {
-            echo "ref=${ref}"
-            echo "digest=${digest}"
-          } >> "$GITHUB_OUTPUT"
-          SCRIPT
+      - name: Look up production
+        id: production-lookup
+        if: steps.config.outputs.production == 'true'
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
+        run: bash .github/scripts/clipcrate-publish.sh lookup "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-production/${IMAGE}"
 
       - name: Authenticate to staging
         if: steps.config.outputs.staging == 'true'
@@ -278,39 +276,55 @@ jobs:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
           service_account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
 
-      # The same loaded image goes to both registries, so staging and
-      # production hold identical bytes rather than two builds of one commit.
-      - name: Push to staging
-        id: staging
+      - name: Look up staging
+        id: staging-lookup
         if: steps.config.outputs.staging == 'true'
         env:
           PROJECT_ID: ${{ vars.GCP_PROJECT_ID_STAGING }}
-        run: |
-          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
-          bash "${RUNNER_TEMP}/push-image.sh" "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-staging/${IMAGE}"
+        run: bash .github/scripts/clipcrate-publish.sh lookup "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-staging/${IMAGE}"
 
-      - name: Authenticate to production
-        if: steps.config.outputs.production == 'true'
+      # One image goes to every registry that lacks the tag: the one already
+      # published if a registry has it, otherwise the one this run built.
+      - name: Choose image to publish
+        id: choose
+        env:
+          STAGING_STATE: ${{ steps.staging-lookup.outputs.state }}
+          STAGING_REF: ${{ steps.staging-lookup.outputs.ref }}
+          STAGING_DIGEST: ${{ steps.staging-lookup.outputs.digest }}
+          PRODUCTION_STATE: ${{ steps.production-lookup.outputs.state }}
+          PRODUCTION_REF: ${{ steps.production-lookup.outputs.ref }}
+          PRODUCTION_DIGEST: ${{ steps.production-lookup.outputs.digest }}
+        run: bash .github/scripts/clipcrate-publish.sh choose
+
+      - name: Push to staging
+        id: staging-push
+        if: steps.staging-lookup.outputs.state == 'absent'
+        env:
+          SOURCE_IMAGE: ${{ steps.choose.outputs.source }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_STAGING }}
+        run: bash .github/scripts/clipcrate-publish.sh push "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-staging/${IMAGE}"
+
+      - name: Authenticate to production for push
+        if: steps.production-lookup.outputs.state == 'absent'
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
           service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
 
       - name: Push to production
-        id: production
-        if: steps.config.outputs.production == 'true'
+        id: production-push
+        if: steps.production-lookup.outputs.state == 'absent'
         env:
+          SOURCE_IMAGE: ${{ steps.choose.outputs.source }}
           PROJECT_ID: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
-        run: |
-          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
-          bash "${RUNNER_TEMP}/push-image.sh" "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-production/${IMAGE}"
+        run: bash .github/scripts/clipcrate-publish.sh push "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-production/${IMAGE}"
 
       - name: Summary
         env:
-          STAGING_REF: ${{ steps.staging.outputs.ref }}
-          STAGING_DIGEST: ${{ steps.staging.outputs.digest }}
-          PRODUCTION_REF: ${{ steps.production.outputs.ref }}
-          PRODUCTION_DIGEST: ${{ steps.production.outputs.digest }}
+          STAGING_REF: ${{ steps.staging-lookup.outputs.ref }}
+          STAGING_DIGEST: ${{ steps.staging-lookup.outputs.digest || steps.staging-push.outputs.digest }}
+          PRODUCTION_REF: ${{ steps.production-lookup.outputs.ref }}
+          PRODUCTION_DIGEST: ${{ steps.production-lookup.outputs.digest || steps.production-push.outputs.digest }}
         run: |
           report() {
             local label="$1" ref="$2" digest="$3"
@@ -328,8 +342,7 @@ jobs:
             report Production "$PRODUCTION_REF" "$PRODUCTION_DIGEST"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Both registries normally hold the same image. They can differ only
-          # if an earlier run published to one registry and failed on the other.
+          # The same image went to both registries, so the digests must match.
           if [[ -n "$STAGING_DIGEST" && -n "$PRODUCTION_DIGEST" && "$STAGING_DIGEST" != "$PRODUCTION_DIGEST" ]]; then
             echo "::error::Staging and production hold different images for ${SHORT_SHA}: ${STAGING_DIGEST} and ${PRODUCTION_DIGEST}"
             exit 1
