@@ -30,7 +30,7 @@ on:
     paths:
       - clipcrate/**
       - .github/workflows/clipcrate-image.yml
-      - .github/scripts/clipcrate-publish.sh
+      - .github/scripts/clipcrate-publish*.sh
   workflow_dispatch:
     inputs:
       ref:
@@ -167,6 +167,12 @@ jobs:
           fi
           echo "clipcrate started and stopped at the database connection, as expected with no database."
 
+      # The publish job only runs on main, so pull requests run its script
+      # here against two throwaway local registries instead.
+      - name: Test the publish script
+        if: github.event_name == 'pull_request'
+        run: bash .github/scripts/clipcrate-publish-test.sh "${IMAGE}:local"
+
       # The publish job has cloud credentials and deliberately builds nothing,
       # so the tested image is handed to it as a file.
       - name: Save image for publishing
@@ -190,10 +196,11 @@ jobs:
     # The ref check repeats the one in the build job. Workload Identity also
     # only trusts refs/heads/main for image pushes, which is the real boundary.
     if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main'
-    # One publish at a time per commit, so a main push and a manual run for the
-    # same commit cannot interleave their pushes.
+    # One publish at a time per tag, so two runs that would write the same tag
+    # (a main push and a manual run for one commit, or two commits that share
+    # a 7-character prefix) cannot interleave.
     concurrency:
-      group: clipcrate-publish-${{ needs.build.outputs.target-sha }}
+      group: clipcrate-publish-${{ needs.build.outputs.short-sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -245,30 +252,8 @@ jobs:
           name: clipcrate-image
           path: ${{ runner.temp }}
 
-      - name: Load image
-        run: |
-          docker load --input "${RUNNER_TEMP}/clipcrate-image.tar.gz"
-          docker image inspect "${IMAGE}:local" >/dev/null
-          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
-
-      # A short-SHA tag is published once and then left alone, so a rerun or
-      # a manual run cannot replace the image behind a tag that a deployment
-      # may already pin. Both registries are looked up before anything is
-      # pushed. See .github/scripts/clipcrate-publish.sh.
-      - name: Authenticate to production
-        if: steps.config.outputs.production == 'true'
-        uses: google-github-actions/auth@v3
-        with:
-          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
-          service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
-
-      - name: Look up production
-        id: production-lookup
-        if: steps.config.outputs.production == 'true'
-        env:
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
-        run: bash .github/scripts/clipcrate-publish.sh lookup "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-production/${IMAGE}"
-
+      # Each registry gets its own login file, so the publish script can read
+      # one registry and write the other in a single copy.
       - name: Authenticate to staging
         if: steps.config.outputs.staging == 'true'
         uses: google-github-actions/auth@v3
@@ -276,74 +261,32 @@ jobs:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
           service_account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
 
-      - name: Look up staging
-        id: staging-lookup
+      - name: Log in to the staging registry
         if: steps.config.outputs.staging == 'true'
-        env:
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_STAGING }}
-        run: bash .github/scripts/clipcrate-publish.sh lookup "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-staging/${IMAGE}"
+        run: |
+          gcloud auth print-access-token | skopeo login --authfile "${RUNNER_TEMP}/staging-auth.json" \
+            --username oauth2accesstoken --password-stdin "${GCP_REGION}-docker.pkg.dev"
 
-      # One image goes to every registry that lacks the tag: the one already
-      # published if a registry has it, otherwise the one this run built.
-      - name: Choose image to publish
-        id: choose
-        env:
-          STAGING_STATE: ${{ steps.staging-lookup.outputs.state }}
-          STAGING_REF: ${{ steps.staging-lookup.outputs.ref }}
-          STAGING_DIGEST: ${{ steps.staging-lookup.outputs.digest }}
-          PRODUCTION_STATE: ${{ steps.production-lookup.outputs.state }}
-          PRODUCTION_REF: ${{ steps.production-lookup.outputs.ref }}
-          PRODUCTION_DIGEST: ${{ steps.production-lookup.outputs.digest }}
-        run: bash .github/scripts/clipcrate-publish.sh choose
-
-      - name: Push to staging
-        id: staging-push
-        if: steps.staging-lookup.outputs.state == 'absent'
-        env:
-          SOURCE_IMAGE: ${{ steps.choose.outputs.source }}
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_STAGING }}
-        run: bash .github/scripts/clipcrate-publish.sh push "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-staging/${IMAGE}"
-
-      - name: Authenticate to production for push
-        if: steps.production-lookup.outputs.state == 'absent'
+      - name: Authenticate to production
+        if: steps.config.outputs.production == 'true'
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
           service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
 
-      - name: Push to production
-        id: production-push
-        if: steps.production-lookup.outputs.state == 'absent'
-        env:
-          SOURCE_IMAGE: ${{ steps.choose.outputs.source }}
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
-        run: bash .github/scripts/clipcrate-publish.sh push "${GCP_REGION}-docker.pkg.dev/${PROJECT_ID}/containers-production/${IMAGE}"
-
-      - name: Summary
-        env:
-          STAGING_REF: ${{ steps.staging-lookup.outputs.ref }}
-          STAGING_DIGEST: ${{ steps.staging-lookup.outputs.digest || steps.staging-push.outputs.digest }}
-          PRODUCTION_REF: ${{ steps.production-lookup.outputs.ref }}
-          PRODUCTION_DIGEST: ${{ steps.production-lookup.outputs.digest || steps.production-push.outputs.digest }}
+      - name: Log in to the production registry
+        if: steps.config.outputs.production == 'true'
         run: |
-          report() {
-            local label="$1" ref="$2" digest="$3"
-            if [[ -z "$ref" ]]; then
-              printf -- '- **%s:** not pushed, repository variables are not set\n' "$label"
-            else
-              # shellcheck disable=SC2016
-              printf -- '- **%s:** `%s`, digest `%s`\n' "$label" "$ref" "$digest"
-            fi
-          }
+          gcloud auth print-access-token | skopeo login --authfile "${RUNNER_TEMP}/production-auth.json" \
+            --username oauth2accesstoken --password-stdin "${GCP_REGION}-docker.pkg.dev"
 
-          {
-            printf -- '### clipcrate image for %s\n\n' "$TARGET_SHA"
-            report Staging "$STAGING_REF" "$STAGING_DIGEST"
-            report Production "$PRODUCTION_REF" "$PRODUCTION_DIGEST"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # The same image went to both registries, so the digests must match.
-          if [[ -n "$STAGING_DIGEST" && -n "$PRODUCTION_DIGEST" && "$STAGING_DIGEST" != "$PRODUCTION_DIGEST" ]]; then
-            echo "::error::Staging and production hold different images for ${SHORT_SHA}: ${STAGING_DIGEST} and ${PRODUCTION_DIGEST}"
-            exit 1
-          fi
+      # A short-SHA tag is published once and then left alone, and staging and
+      # production get the same image. See .github/scripts/clipcrate-publish.sh.
+      - name: Publish
+        env:
+          IMAGE_ARCHIVE: ${{ runner.temp }}/clipcrate-image.tar.gz
+          STAGING_IMAGE: ${{ steps.config.outputs.staging == 'true' && format('{0}-docker.pkg.dev/{1}/containers-staging/{2}', env.GCP_REGION, vars.GCP_PROJECT_ID_STAGING, env.IMAGE) || '' }}
+          STAGING_AUTHFILE: ${{ runner.temp }}/staging-auth.json
+          PRODUCTION_IMAGE: ${{ steps.config.outputs.production == 'true' && format('{0}-docker.pkg.dev/{1}/containers-production/{2}', env.GCP_REGION, vars.GCP_PROJECT_ID_PRODUCTION, env.IMAGE) || '' }}
+          PRODUCTION_AUTHFILE: ${{ runner.temp }}/production-auth.json
+        run: bash .github/scripts/clipcrate-publish.sh

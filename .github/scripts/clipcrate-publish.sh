@@ -1,114 +1,149 @@
 #!/usr/bin/env bash
-# Publishes the clipcrate image to one Artifact Registry repository at a time,
-# for .github/workflows/clipcrate-image.yml.
+# Publishes the tested clipcrate image to Artifact Registry under its
+# 7-character commit SHA, for .github/workflows/clipcrate-image.yml.
 #
-# A short-SHA tag is written once and never replaced, and staging and
-# production are meant to hold the same image for a commit. The workflow runs
-# this in three stages so that holds across reruns and half-finished runs:
+# Two rules hold across reruns, manual runs, and half-finished runs:
 #
-#   lookup <registry-image>   Is the tag already there? Present, absent, or an
-#                             error. A lookup that fails for any other reason
-#                             stops the run rather than risk an overwrite.
-#   choose                    Pick the one image every missing registry gets:
-#                             an image that is already published if there is
-#                             one, otherwise the image this run built.
-#   push <registry-image>     Push the chosen image and record its digest.
+#   1. A tag is written once and never replaced. Every configured registry is
+#      looked up before anything is pushed. A lookup that fails for any reason
+#      other than "not found" stops the run instead of risking an overwrite.
+#   2. Staging and production hold the same image for a commit. The image is
+#      uploaded from the build at most once. Every other registry is filled
+#      by a registry-to-registry copy of that exact digest.
 #
 # Every image is checked against the commit it claims to be, using the
 # org.opencontainers.image.revision label the build sets.
+#
+# Environment:
+#   IMAGE_ARCHIVE         `docker save` archive of the tested image
+#   SHORT_SHA             tag to publish
+#   TARGET_SHA            full commit the image must have been built from
+#   STAGING_IMAGE         registry path without a tag; empty to skip staging
+#   STAGING_AUTHFILE      skopeo auth file for the staging registry
+#   PRODUCTION_IMAGE      registry path without a tag; empty to skip production
+#   PRODUCTION_AUTHFILE   skopeo auth file for the production registry
 set -euo pipefail
 
-: "${IMAGE:?}" "${SHORT_SHA:?}" "${TARGET_SHA:?}" "${GITHUB_OUTPUT:?}"
+: "${IMAGE_ARCHIVE:?}" "${SHORT_SHA:?}" "${TARGET_SHA:?}"
 
 REVISION_LABEL=org.opencontainers.image.revision
+DIGEST_PATTERN='^sha256:[0-9a-f]{64}$'
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 
 fail() {
-  echo "::error::$*"
+  echo "::error::$*" >&2
   exit 1
 }
 
-# Prints the digest the given registry knows a local image by.
-registry_digest() {
-  local image="$1" registry_image="$2" digest
-  digest="$(docker image inspect "$image" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-    | grep -F "${registry_image}@" | head -n 1 | cut -d@ -f2 || true)"
-  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    fail "Could not read the registry digest of ${image} in ${registry_image}"
+declare -A image authfile state digest action
+environments=()
+
+add_environment() {
+  local name="$1" registry_image="$2" auth="$3"
+  if [[ -z "$registry_image" ]]; then
+    return
   fi
-  echo "$digest"
+  if [[ ! -f "$auth" ]]; then
+    fail "No registry login for ${name}"
+  fi
+  environments+=("$name")
+  image[$name]="$registry_image"
+  authfile[$name]="$auth"
 }
 
-require_revision() {
-  local image="$1" revision
-  revision="$(docker image inspect "$image" --format "{{index .Config.Labels \"${REVISION_LABEL}\"}}")"
-  if [[ "$revision" != "$TARGET_SHA" ]]; then
-    fail "${image} was built from '${revision:-an unknown commit}', not ${TARGET_SHA}. Refusing to publish or reuse it."
-  fi
-}
+# Sets state[name] to present or absent, and digest[name] when present.
+# Called directly, never in a command substitution, so a failure stops the run.
+look_up() {
+  local name="$1" ref result revision
+  ref="${image[$name]}:${SHORT_SHA}"
 
-lookup() {
-  local registry_image="$1"
-  local ref="${registry_image}:${SHORT_SHA}" error
-
-  if error="$(docker pull --quiet "$ref" 2>&1 >/dev/null)"; then
-    require_revision "$ref"
-    {
-      echo "state=present"
-      echo "ref=${ref}"
-      echo "digest=$(registry_digest "$ref" "$registry_image")"
-    } >> "$GITHUB_OUTPUT"
-    echo "::notice::${ref} is already published and will be left unchanged."
-  elif grep -qiE 'denied|unauthorized|forbidden' <<<"$error"; then
-    fail "Not allowed to read ${ref}: ${error}"
-  elif grep -qiE 'manifest unknown|name unknown|not found' <<<"$error"; then
-    {
-      echo "state=absent"
-      echo "ref=${ref}"
-    } >> "$GITHUB_OUTPUT"
-    echo "${ref} is not published yet."
+  if result="$(skopeo inspect --authfile "${authfile[$name]}" \
+    --format "{{.Digest}} {{index .Labels \"${REVISION_LABEL}\"}}" \
+    "docker://${ref}" 2>"${work}/error")"; then
+    digest[$name]="${result%% *}"
+    revision="${result#* }"
+    if [[ ! "${digest[$name]}" =~ $DIGEST_PATTERN ]]; then
+      fail "Could not read the digest of ${ref}"
+    fi
+    if [[ "$revision" != "$TARGET_SHA" ]]; then
+      fail "${ref} holds an image built from '${revision:-an unknown commit}', not ${TARGET_SHA}. Refusing to reuse or replace it."
+    fi
+    state[$name]=present
+  elif grep -qiE 'denied|unauthorized|forbidden' "${work}/error"; then
+    fail "Not allowed to read ${ref}: $(<"${work}/error")"
+  elif grep -qiE 'manifest unknown|name unknown|not found' "${work}/error"; then
+    state[$name]=absent
   else
-    fail "Could not tell whether ${ref} is published: ${error}"
+    fail "Could not tell whether ${ref} is published: $(<"${work}/error")"
   fi
 }
 
-choose() {
-  local source="${IMAGE}:local"
-  require_revision "$source"
-
-  if [[ "${STAGING_STATE:-}" == "present" && "${PRODUCTION_STATE:-}" == "present" \
-    && "$STAGING_DIGEST" != "$PRODUCTION_DIGEST" ]]; then
-    fail "Staging and production already hold different images for ${SHORT_SHA}: ${STAGING_DIGEST} and ${PRODUCTION_DIGEST}"
+# After a write, the registry must report exactly the digest that was sent.
+confirm() {
+  local name="$1" expected="$2"
+  look_up "$name"
+  if [[ "${state[$name]}" != "present" || "${digest[$name]}" != "$expected" ]]; then
+    fail "${image[$name]}:${SHORT_SHA} is ${digest[$name]:-missing} after publishing, expected ${expected}"
   fi
-
-  if [[ "${STAGING_STATE:-}" == "present" ]]; then
-    source="$STAGING_REF"
-  elif [[ "${PRODUCTION_STATE:-}" == "present" ]]; then
-    source="$PRODUCTION_REF"
-  fi
-
-  echo "source=${source}" >> "$GITHUB_OUTPUT"
-  echo "Image to publish where missing: ${source}"
 }
 
-push() {
-  local registry_image="$1"
-  local ref="${registry_image}:${SHORT_SHA}"
-  : "${SOURCE_IMAGE:?}"
+add_environment staging "${STAGING_IMAGE:-}" "${STAGING_AUTHFILE:-}"
+add_environment production "${PRODUCTION_IMAGE:-}" "${PRODUCTION_AUTHFILE:-}"
 
-  require_revision "$SOURCE_IMAGE"
-  docker tag "$SOURCE_IMAGE" "$ref"
-  docker push "$ref"
-  {
-    echo "ref=${ref}"
-    echo "digest=$(registry_digest "$ref" "$registry_image")"
-  } >> "$GITHUB_OUTPUT"
-}
+if (( ${#environments[@]} == 0 )); then
+  echo "No registry is configured. Nothing to publish."
+else
+  archive_revision="$(skopeo inspect --format "{{index .Labels \"${REVISION_LABEL}\"}}" "docker-archive:${IMAGE_ARCHIVE}")"
+  if [[ "$archive_revision" != "$TARGET_SHA" ]]; then
+    fail "The built image is labelled '${archive_revision:-with no commit}', not ${TARGET_SHA}. Refusing to publish it."
+  fi
 
-command="${1:?usage: clipcrate-publish.sh lookup|choose|push [registry-image]}"
-shift
-case "$command" in
-  lookup) lookup "${1:?registry image required}" ;;
-  choose) choose ;;
-  push) push "${1:?registry image required}" ;;
-  *) fail "Unknown command: ${command}" ;;
-esac
+  # Look everything up before writing anything.
+  source=""
+  for name in "${environments[@]}"; do
+    look_up "$name"
+    if [[ "${state[$name]}" == "present" ]]; then
+      action[$name]="already published, left unchanged"
+      if [[ -z "$source" ]]; then
+        source="$name"
+      elif [[ "${digest[$name]}" != "${digest[$source]}" ]]; then
+        fail "${source} and ${name} already hold different images for ${SHORT_SHA}: ${digest[$source]} and ${digest[$name]}"
+      fi
+    fi
+  done
+
+  # Nothing published anywhere yet: upload the tested image once.
+  if [[ -z "$source" ]]; then
+    source="${environments[0]}"
+    skopeo copy --dest-authfile "${authfile[$source]}" --digestfile "${work}/digest" \
+      "docker-archive:${IMAGE_ARCHIVE}" "docker://${image[$source]}:${SHORT_SHA}"
+    confirm "$source" "$(<"${work}/digest")"
+    action[$source]="published"
+  fi
+
+  # Fill every other registry with that exact image.
+  for name in "${environments[@]}"; do
+    if [[ "${state[$name]}" == "absent" ]]; then
+      skopeo copy --preserve-digests \
+        --src-authfile "${authfile[$source]}" --dest-authfile "${authfile[$name]}" \
+        "docker://${image[$source]}@${digest[$source]}" "docker://${image[$name]}:${SHORT_SHA}"
+      confirm "$name" "${digest[$source]}"
+      action[$name]="published"
+    fi
+  done
+fi
+
+{
+  printf -- '### clipcrate image for %s\n\n' "$TARGET_SHA"
+  for name in staging production; do
+    if [[ -n "${image[$name]:-}" ]]; then
+      # shellcheck disable=SC2016
+      printf -- '- **%s:** `%s:%s`, digest `%s` (%s)\n' \
+        "$name" "${image[$name]}" "$SHORT_SHA" "${digest[$name]}" "${action[$name]}"
+    else
+      printf -- '- **%s:** not pushed, repository variables are not set\n' "$name"
+    fi
+  done
+} | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
