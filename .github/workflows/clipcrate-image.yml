@@ -1,0 +1,285 @@
+name: clipcrate image
+
+# Builds the clipcrate container image, checks that the binary inside it can
+# start, and publishes it to Artifact Registry tagged with the 7-character
+# commit SHA.
+#
+# Why this exists: nothing in this repo built a container, so every clipcrate
+# image was built and pushed by hand.
+#
+# Publishing needs six repository variables (listed in the publish job) and
+# divinevideo/divine-clips allow-listed for Workload Identity in
+# divine-iac-coreconfig. Until both are in place the push steps are skipped
+# with a warning and the run stays green.
+#
+# This workflow publishes images only. It never deploys: production promotion
+# is a separate, deliberate step that pins one of these tags or its digest.
+#
+# It intentionally publishes no `latest` tag, because Kubernetes treats
+# :latest images as imagePullPolicy: Always.
+
+on:
+  # No `paths:` filter here on purpose: every commit on main gets an image, so
+  # any main commit can be deployed or rolled back to by its short SHA.
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - clipcrate/**
+      - .github/workflows/clipcrate-image.yml
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or SHA to publish (must be a commit on main)
+        required: true
+        default: main
+
+# Each main push gets its own group, keyed by commit, so a later push can never
+# replace a queued one or cancel a push that is half way through.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && github.sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: clipcrate
+  GCP_REGION: us-central1
+
+jobs:
+  build:
+    name: Build and smoke test
+    runs-on: ubuntu-latest
+    outputs:
+      target-sha: ${{ steps.resolve.outputs.target-sha }}
+      short-sha: ${{ steps.resolve.outputs.short-sha }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          # A manual run needs full history to prove the commit is on main.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && 0 || 1 }}
+          persist-credentials: false
+
+      - name: Resolve target commit
+        id: resolve
+        run: |
+          target_sha="$(git rev-parse HEAD)"
+          short_sha="${target_sha::7}"
+          if [[ ! "$short_sha" =~ ^[0-9a-f]{7}$ ]]; then
+            echo "::error::Short SHA '${short_sha}' is not 7 lowercase hex characters"
+            exit 1
+          fi
+
+          publish=false
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+                publish=true
+              fi
+              ;;
+            workflow_dispatch)
+              if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+                echo "::notice::Run started from ${GITHUB_REF}, not main: building and testing only, nothing is published."
+              else
+                git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+                if ! git merge-base --is-ancestor "$target_sha" refs/remotes/origin/main; then
+                  echo "::error::${target_sha} is not on main. Only commits that have landed on main can be published."
+                  exit 1
+                fi
+                publish=true
+              fi
+              ;;
+          esac
+
+          {
+            echo "target-sha=${target_sha}"
+            echo "short-sha=${short_sha}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: clipcrate
+          file: clipcrate/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}:local
+          cache-from: type=gha,scope=clipcrate
+          cache-to: type=gha,mode=max,scope=clipcrate
+
+      # Catches an image whose binary cannot run: a shared library the runtime
+      # stage does not install, or missing CA certificates for outbound TLS.
+      - name: Check shared libraries and CA certificates
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh "${IMAGE}:local" -ec '
+            test -x /usr/local/bin/clipcrate
+            test -s /etc/ssl/certs/ca-certificates.crt
+            libs="$(ldd /usr/local/bin/clipcrate)"
+            echo "$libs"
+            if echo "$libs" | grep -q "not found"; then
+              echo "::error::clipcrate links against a shared library the image does not provide"
+              exit 1
+            fi
+          '
+
+      # Runs the image exactly as Kubernetes would, with no network and no
+      # configuration. clipcrate has no database to reach, so the expected
+      # result is its own startup error. Anything else (the loader failing, a
+      # crash, a missing command) means the image is broken.
+      #
+      # clipcrate gives up on the database after about 30 seconds, so the wait
+      # is long enough to see that exit rather than race it.
+      - name: Check the binary starts
+        run: |
+          container="$(docker create --network none "${IMAGE}:local")"
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker start "$container" >/dev/null
+
+          if status="$(timeout 120 docker wait "$container")"; then
+            output="$(docker logs "$container" 2>&1)"
+            echo "$output"
+            if [[ "$status" != "1" ]] || ! grep -q '^Error: ' <<<"$output"; then
+              echo "::error::clipcrate exited with status ${status} instead of its own startup error"
+              exit 1
+            fi
+            echo "clipcrate started and stopped with its own startup error, as expected without a database."
+          else
+            docker logs "$container" 2>&1
+            if [[ "$(docker inspect --format '{{.State.Running}}' "$container")" != "true" ]]; then
+              echo "::error::could not determine how clipcrate exited"
+              exit 1
+            fi
+            echo "clipcrate was still running after 120 seconds."
+          fi
+
+      # The publish job has cloud credentials and deliberately runs no code
+      # from this repository, so the tested image is handed to it as a file.
+      - name: Save image for publishing
+        if: steps.resolve.outputs.publish == 'true'
+        run: docker save "${IMAGE}:local" | gzip > "${RUNNER_TEMP}/clipcrate-image.tar.gz"
+
+      - name: Upload image for publishing
+        if: steps.resolve.outputs.publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipcrate-image
+          path: ${{ runner.temp }}/clipcrate-image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    name: Publish to Artifact Registry
+    runs-on: ubuntu-latest
+    needs: build
+    # The ref check repeats the one in the build job. Workload Identity also
+    # only trusts refs/heads/main for image pushes, which is the real boundary.
+    if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    permissions:
+      id-token: write
+    env:
+      SHORT_SHA: ${{ needs.build.outputs.short-sha }}
+      TARGET_SHA: ${{ needs.build.outputs.target-sha }}
+    steps:
+      - name: Check registry configuration
+        id: config
+        env:
+          GCP_PROJECT_ID_STAGING: ${{ vars.GCP_PROJECT_ID_STAGING }}
+          WORKLOAD_IDENTITY_PROVIDER_STAGING: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
+          SERVICE_ACCOUNT_STAGING: ${{ vars.SERVICE_ACCOUNT_STAGING }}
+          GCP_PROJECT_ID_PRODUCTION: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
+          WORKLOAD_IDENTITY_PROVIDER_PRODUCTION: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
+          SERVICE_ACCOUNT_PRODUCTION: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
+        run: |
+          check() {
+            local environment="$1" suffix="$2" missing=() name
+            for name in "GCP_PROJECT_ID_${suffix}" "WORKLOAD_IDENTITY_PROVIDER_${suffix}" "SERVICE_ACCOUNT_${suffix}"; do
+              if [[ -z "${!name}" ]]; then
+                missing+=("$name")
+              fi
+            done
+
+            if (( ${#missing[@]} > 0 )); then
+              echo "::warning title=clipcrate image not pushed to ${environment}::Repository variables not set: ${missing[*]}. Set them, and allow-list divinevideo/divine-clips in divine-iac-coreconfig infrastructure/environments/${environment}/workload-identity (github_repositories_additional and image_writer_repositories), to start publishing."
+              echo "${environment}=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "${environment}=true" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          check staging STAGING
+          check production PRODUCTION
+
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: clipcrate-image
+          path: ${{ runner.temp }}
+
+      - name: Load image
+        run: |
+          docker load --input "${RUNNER_TEMP}/clipcrate-image.tar.gz"
+          docker image inspect "${IMAGE}:local" >/dev/null
+
+      # The same loaded image goes to both registries, so staging and
+      # production hold identical bytes rather than two builds of one commit.
+      - name: Push to Staging
+        if: steps.config.outputs.staging == 'true'
+        uses: divinevideo/divine-github-actions/docker-push-gcp@v1
+        with:
+          image-name: ${{ env.IMAGE }}:local
+          registry-image: ${{ env.IMAGE }}
+          tags: ${{ needs.build.outputs.short-sha }}
+          wif-provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
+          service-account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
+          project-id: ${{ vars.GCP_PROJECT_ID_STAGING }}
+          repository: containers-staging
+          region: ${{ env.GCP_REGION }}
+
+      - name: Push to Production
+        if: steps.config.outputs.production == 'true'
+        uses: divinevideo/divine-github-actions/docker-push-gcp@v1
+        with:
+          image-name: ${{ env.IMAGE }}:local
+          registry-image: ${{ env.IMAGE }}
+          tags: ${{ needs.build.outputs.short-sha }}
+          wif-provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
+          service-account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
+          project-id: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
+          repository: containers-production
+          region: ${{ env.GCP_REGION }}
+
+      - name: Summary
+        env:
+          STAGING: ${{ steps.config.outputs.staging }}
+          PRODUCTION: ${{ steps.config.outputs.production }}
+          GCP_PROJECT_ID_STAGING: ${{ vars.GCP_PROJECT_ID_STAGING }}
+          GCP_PROJECT_ID_PRODUCTION: ${{ vars.GCP_PROJECT_ID_PRODUCTION }}
+        run: |
+          report() {
+            local label="$1" pushed="$2" project="$3" repository="$4" registry_image digest
+            if [[ "$pushed" != "true" ]]; then
+              printf -- '- **%s:** not pushed, repository variables are not set\n' "$label"
+              return
+            fi
+
+            registry_image="${GCP_REGION}-docker.pkg.dev/${project}/${repository}/${IMAGE}"
+            digest="$(docker image inspect "${IMAGE}:local" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+              | grep -F "${registry_image}@" | head -n 1 | cut -d@ -f2 || true)"
+            # shellcheck disable=SC2016
+            printf -- '- **%s:** `%s:%s`, digest `%s`\n' "$label" "$registry_image" "$SHORT_SHA" "${digest:-unavailable}"
+          }
+
+          {
+            printf -- '### clipcrate image for %s\n\n' "$TARGET_SHA"
+            report Staging "$STAGING" "$GCP_PROJECT_ID_STAGING" containers-staging
+            report Production "$PRODUCTION" "$GCP_PROJECT_ID_PRODUCTION" containers-production
+          } >> "$GITHUB_STEP_SUMMARY"
