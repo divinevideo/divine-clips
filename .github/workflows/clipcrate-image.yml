@@ -209,8 +209,11 @@ jobs:
       SHORT_SHA: ${{ needs.build.outputs.short-sha }}
       TARGET_SHA: ${{ needs.build.outputs.target-sha }}
     steps:
-      # Staging and production are published together or not at all, which
-      # is what lets the publish script keep them holding the same image.
+      # Publishing needs both registries configured. A run that could see only
+      # one could not keep the two holding the same image. This is about
+      # configuration, not atomicity: staging is written first, so a failed
+      # production copy leaves staging populated until a retry fills
+      # production from it.
       - name: Check registry configuration
         id: config
         env:
