@@ -9,8 +9,8 @@ name: clipcrate image
 #
 # Publishing needs six repository variables (listed in the publish job) and
 # divinevideo/divine-clips allow-listed for Workload Identity in
-# divine-iac-coreconfig. Until both are in place the push steps are skipped
-# with a warning and the run stays green.
+# divine-iac-coreconfig. Until all six variables are set, publishing is
+# skipped with a warning and the run stays green.
 #
 # This workflow publishes images only. It never deploys: production promotion
 # is a separate, deliberate step that pins one of these tags or its digest.
@@ -209,6 +209,8 @@ jobs:
       SHORT_SHA: ${{ needs.build.outputs.short-sha }}
       TARGET_SHA: ${{ needs.build.outputs.target-sha }}
     steps:
+      # Staging and production are published together or not at all, which
+      # is what lets the publish script keep them holding the same image.
       - name: Check registry configuration
         id: config
         env:
@@ -219,34 +221,37 @@ jobs:
           WORKLOAD_IDENTITY_PROVIDER_PRODUCTION: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
           SERVICE_ACCOUNT_PRODUCTION: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
         run: |
-          check() {
-            local environment="$1" suffix="$2" missing=() name
-            for name in "GCP_PROJECT_ID_${suffix}" "WORKLOAD_IDENTITY_PROVIDER_${suffix}" "SERVICE_ACCOUNT_${suffix}"; do
-              if [[ -z "${!name}" ]]; then
-                missing+=("$name")
-              fi
-            done
-
-            if (( ${#missing[@]} > 0 )); then
-              echo "::warning title=clipcrate image not pushed to ${environment}::Repository variables not set: ${missing[*]}. Set them, and allow-list divinevideo/divine-clips in divine-iac-coreconfig infrastructure/environments/${environment}/workload-identity (github_repositories_additional and image_writer_repositories), to start publishing."
-              echo "${environment}=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "${environment}=true" >> "$GITHUB_OUTPUT"
+          missing=()
+          for name in \
+            GCP_PROJECT_ID_STAGING WORKLOAD_IDENTITY_PROVIDER_STAGING SERVICE_ACCOUNT_STAGING \
+            GCP_PROJECT_ID_PRODUCTION WORKLOAD_IDENTITY_PROVIDER_PRODUCTION SERVICE_ACCOUNT_PRODUCTION; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("$name")
             fi
-          }
+          done
 
-          check staging STAGING
-          check production PRODUCTION
+          if (( ${#missing[@]} > 0 )); then
+            echo "::warning title=clipcrate image not published::Repository variables not set: ${missing[*]}. All six are required. Set them, and allow-list divinevideo/divine-clips in divine-iac-coreconfig infrastructure/environments/{staging,production}/workload-identity (github_repositories_additional and image_writer_repositories), to start publishing."
+            {
+              printf -- '### clipcrate image for %s\n\n' "$TARGET_SHA"
+              printf -- 'Not published. Repository variables not set: %s\n' "${missing[*]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # Only the publish script, and always from main: this job runs only
       # when the workflow itself was loaded from main. The commit being
       # published is never checked out here.
       - uses: actions/checkout@v4
+        if: steps.config.outputs.configured == 'true'
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
       - name: Download image
+        if: steps.config.outputs.configured == 'true'
         uses: actions/download-artifact@v4
         with:
           name: clipcrate-image
@@ -255,27 +260,27 @@ jobs:
       # Each registry gets its own login file, so the publish script can read
       # one registry and write the other in a single copy.
       - name: Authenticate to staging
-        if: steps.config.outputs.staging == 'true'
+        if: steps.config.outputs.configured == 'true'
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_STAGING }}
           service_account: ${{ vars.SERVICE_ACCOUNT_STAGING }}
 
       - name: Log in to the staging registry
-        if: steps.config.outputs.staging == 'true'
+        if: steps.config.outputs.configured == 'true'
         run: |
           gcloud auth print-access-token | skopeo login --authfile "${RUNNER_TEMP}/staging-auth.json" \
             --username oauth2accesstoken --password-stdin "${GCP_REGION}-docker.pkg.dev"
 
       - name: Authenticate to production
-        if: steps.config.outputs.production == 'true'
+        if: steps.config.outputs.configured == 'true'
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_PRODUCTION }}
           service_account: ${{ vars.SERVICE_ACCOUNT_PRODUCTION }}
 
       - name: Log in to the production registry
-        if: steps.config.outputs.production == 'true'
+        if: steps.config.outputs.configured == 'true'
         run: |
           gcloud auth print-access-token | skopeo login --authfile "${RUNNER_TEMP}/production-auth.json" \
             --username oauth2accesstoken --password-stdin "${GCP_REGION}-docker.pkg.dev"
@@ -283,10 +288,11 @@ jobs:
       # A short-SHA tag is published once and then left alone, and staging and
       # production get the same image. See .github/scripts/clipcrate-publish.sh.
       - name: Publish
+        if: steps.config.outputs.configured == 'true'
         env:
           IMAGE_ARCHIVE: ${{ runner.temp }}/clipcrate-image.tar.gz
-          STAGING_IMAGE: ${{ steps.config.outputs.staging == 'true' && format('{0}-docker.pkg.dev/{1}/containers-staging/{2}', env.GCP_REGION, vars.GCP_PROJECT_ID_STAGING, env.IMAGE) || '' }}
+          STAGING_IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID_STAGING }}/containers-staging/${{ env.IMAGE }}
           STAGING_AUTHFILE: ${{ runner.temp }}/staging-auth.json
-          PRODUCTION_IMAGE: ${{ steps.config.outputs.production == 'true' && format('{0}-docker.pkg.dev/{1}/containers-production/{2}', env.GCP_REGION, vars.GCP_PROJECT_ID_PRODUCTION, env.IMAGE) || '' }}
+          PRODUCTION_IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID_PRODUCTION }}/containers-production/${{ env.IMAGE }}
           PRODUCTION_AUTHFILE: ${{ runner.temp }}/production-auth.json
         run: bash .github/scripts/clipcrate-publish.sh
